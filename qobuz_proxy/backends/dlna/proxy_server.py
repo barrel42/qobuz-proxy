@@ -6,12 +6,13 @@ handling URL expiration transparently.
 """
 
 import asyncio
+import contextlib
 import logging
 import socket
 import time
 import traceback
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional
 
 from aiohttp import web, ClientError, ClientSession, ClientTimeout
 
@@ -30,6 +31,21 @@ READ_TIMEOUT_SECONDS = 30
 # before giving up, and how long to back off between attempts.
 MAX_UPSTREAM_RETRIES = 3
 UPSTREAM_RETRY_DELAY_SECONDS = 0.5
+# Read-ahead buffer: read from the CDN ahead of the renderer so short upstream
+# stalls and reconnect pauses never drain the device's playback buffer (the
+# likely cause of renderer-initiated skips — see the stream diagnostics below).
+DEFAULT_READAHEAD_BUFFER_BYTES = 6 * 1024 * 1024  # 6 MB
+# Instrumentation thresholds: a CDN read or a renderer write that blocks longer
+# than this is logged. A sub-timeout hiccup (the read timeout is 30 s) is long
+# enough to underrun a renderer, yet today it leaves no trace in the logs.
+SLOW_UPSTREAM_READ_SECONDS = 2.0
+SLOW_CLIENT_WRITE_SECONDS = 2.0
+# A short full-body GET that is followed by a new request for the same track
+# within this window is a renderer probe (Sonos opens a GET, reads a few
+# hundred KB to sniff codec/headers, aborts and re-opens — often with a Range),
+# not a genuine mid-stream drop. The drop warning is held back this long so it
+# can be downgraded when the follow-up request arrives.
+PROBE_FOLLOWUP_WINDOW_SECONDS = 2.0
 
 
 def _parse_range_start(range_header: str) -> int:
@@ -53,6 +69,42 @@ class RegisteredTrack:
         """Check if the URL has expired or is about to expire."""
         age = time.time() - self.url_fetched_at
         return age >= max_age
+
+
+# Messages flowing from the upstream reader task to the client-facing consumer
+# loop through the read-ahead queue. Bytes are chunk payloads; the dataclasses
+# below are the control messages.
+@dataclass
+class _UpstreamHeaders:
+    """Upstream response headers, sent before the first chunk."""
+
+    status: int  # 200 or 206
+    content_length: Optional[str] = None
+    content_range: Optional[str] = None
+
+
+@dataclass
+class _UpstreamFatal:
+    """The CDN could not be recovered from; the client stream must end."""
+
+    reason: str
+    status: Optional[int] = None  # bad HTTP status, when that was the cause
+
+
+@dataclass
+class _UpstreamDone:
+    """The CDN delivered the complete (remaining) body."""
+
+
+@dataclass
+class _PendingDrop:
+    """A short full-body GET held back while we check for a probe follow-up."""
+
+    track_id: str
+    bytes_sent: int
+    expected_bytes: Optional[int]
+    elapsed: float
+    rate_mbps: float
 
 
 class AudioProxyServer:
@@ -86,6 +138,7 @@ class AudioProxyServer:
         host: str = "0.0.0.0",
         port: int = 7120,
         url_max_age: float = DEFAULT_URL_MAX_AGE_SECONDS,
+        readahead_bytes: int = DEFAULT_READAHEAD_BUFFER_BYTES,
     ):
         """
         Initialize audio proxy server.
@@ -95,14 +148,23 @@ class AudioProxyServer:
             host: Host to bind to
             port: Port to listen on
             url_max_age: Maximum URL age before refresh (seconds)
+            readahead_bytes: How far to read ahead of the renderer from the
+                CDN (bytes). Short upstream stalls and reconnect pauses are
+                absorbed by this buffer instead of underrunning the device.
         """
         self._url_provider = url_provider
         self._host = host
         self._port = port
         self._url_max_age = url_max_age
+        self._readahead_bytes = readahead_bytes
 
         self._tracks: Dict[str, RegisteredTrack] = {}
         self._on_delivery_failure: Optional[Callable[[str, bool], None]] = None
+        # Short full-body GETs held back before logging them as a mid-stream
+        # drop: if the renderer re-requests the same track within the probe
+        # window (Sonos startup pattern), they are downgraded to debug.
+        self._pending_drop_logs: Dict[str, List[_PendingDrop]] = {}
+        self._pending_drop_flushers: Dict[str, "asyncio.Task[None]"] = {}
         self._app: Optional[web.Application] = None
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
@@ -149,6 +211,8 @@ class AudioProxyServer:
             self._runner = None
 
         self._tracks.clear()
+        self._pending_drop_logs.clear()
+        self._pending_drop_flushers.clear()
         logger.info("Audio proxy server stopped")
 
     def register_track(
@@ -283,11 +347,21 @@ class AudioProxyServer:
     ) -> web.StreamResponse:
         """Proxy the audio stream from Qobuz CDN.
 
-        If the upstream connection dies mid-stream (the CDN occasionally aborts
-        long-running transfers with a short read), reconnect with a Range
-        request from the last byte delivered to the client instead of dropping
-        the renderer's stream mid-track.
+        The CDN is read by a background task into a bounded read-ahead buffer
+        (``self._readahead_bytes``); the client is fed from that buffer. This
+        decouples the two legs: short upstream stalls and reconnect pauses are
+        absorbed by the buffer instead of underrunning the renderer's playback
+        buffer (the suspected cause of renderer-initiated track skips). If the
+        upstream connection dies mid-stream (the CDN occasionally aborts
+        long-running transfers with a short read), the reader reconnects with
+        a Range request from the last byte *read* — the client never notices,
+        because the buffer keeps supplying audio while it reconnects.
         """
+        # A new request for this track resolves any pending "dropped
+        # mid-stream" warning: a quick re-request is the renderer's probe /
+        # startup pattern, not a genuine drop.
+        self._note_followup_request(proxy_key)
+
         # Build headers for upstream request
         headers: Dict[str, str] = {}
 
@@ -299,22 +373,162 @@ class AudioProxyServer:
             request_start = _parse_range_start(range_header)
             logger.debug(f"Proxying with Range: {range_header}")
 
-        # No total timeout for streaming, but a per-read timeout so a stalled
-        # CDN connection fails fast instead of hanging forever.
-        timeout = ClientTimeout(total=None, connect=30, sock_read=READ_TIMEOUT_SECONDS)
+        max_items = max(1, self._readahead_bytes // STREAM_CHUNK_SIZE)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=max_items)
+        producer = asyncio.create_task(
+            self._upstream_reader(track, proxy_key, headers, request_start, queue)
+        )
 
         response: Optional[web.StreamResponse] = None
         expected_bytes: Optional[int] = None
         is_range = range_header is not None
         stream_start = time.monotonic()
         bytes_sent = 0
+
+        try:
+            while True:
+                msg = await queue.get()
+
+                if isinstance(msg, _UpstreamHeaders):
+                    status = 206 if msg.status == 206 else 200
+                    response_headers: Dict[str, str] = {
+                        "Content-Type": track.content_type,
+                        "Accept-Ranges": "bytes",
+                    }
+                    if msg.content_length is not None:
+                        response_headers["Content-Length"] = msg.content_length
+                        expected_bytes = (
+                            int(msg.content_length) if msg.content_length.isdigit() else None
+                        )
+                    if msg.content_range is not None:
+                        response_headers["Content-Range"] = msg.content_range
+
+                    logger.debug(f"Streaming track {track.track_id}, headers: {response_headers}")
+                    response = web.StreamResponse(
+                        status=status,
+                        headers=response_headers,
+                    )
+                    try:
+                        await response.prepare(request)
+                    except (ConnectionResetError, ConnectionError):
+                        logger.debug(
+                            f"Client connection closed for track {track.track_id} "
+                            "before headers were sent"
+                        )
+                        return web.Response(status=499, text="Client closed connection")
+                    continue
+
+                if isinstance(msg, _UpstreamFatal):
+                    logger.error(f"Upstream failed for track {track.track_id}: {msg.reason}")
+                    self._report_delivery_failure(proxy_key, response is None)
+                    if response is None:
+                        return web.Response(
+                            status=502,
+                            text=f"Upstream error: {msg.reason}",
+                        )
+                    # Headers already sent — nothing more we can do
+                    self._log_stream_end(
+                        track=track,
+                        proxy_key=proxy_key,
+                        bytes_sent=bytes_sent,
+                        expected_bytes=expected_bytes,
+                        elapsed=time.monotonic() - stream_start,
+                        is_range=is_range,
+                        completed=False,
+                    )
+                    return response
+
+                if isinstance(msg, _UpstreamDone):
+                    if response is None:  # defensive: headers always come first
+                        return web.Response(status=502, text="Upstream error: no response headers")
+                    await response.write_eof()
+                    self._log_stream_end(
+                        track=track,
+                        proxy_key=proxy_key,
+                        bytes_sent=bytes_sent,
+                        expected_bytes=expected_bytes,
+                        elapsed=time.monotonic() - stream_start,
+                        is_range=is_range,
+                        completed=True,
+                    )
+                    return response
+
+                # A chunk payload: write it to the client
+                if response is None:  # defensive: headers always precede chunks
+                    return web.Response(
+                        status=502, text="Proxy error: stream started without headers"
+                    )
+                write_start = time.monotonic()
+                try:
+                    await response.write(msg)
+                except (ConnectionResetError, ConnectionError):
+                    # Client disconnected - this is normal when Sonos probes or seeks
+                    logger.debug(f"Client connection closed for track {track.track_id}")
+                    self._log_stream_end(
+                        track=track,
+                        proxy_key=proxy_key,
+                        bytes_sent=bytes_sent,
+                        expected_bytes=expected_bytes,
+                        elapsed=time.monotonic() - stream_start,
+                        is_range=is_range,
+                        completed=False,
+                    )
+                    return response
+                write_stall = time.monotonic() - write_start
+                if write_stall >= SLOW_CLIENT_WRITE_SECONDS:
+                    logger.warning(
+                        "Renderer slow to consume track %s: write blocked for %.1fs "
+                        "(%d bytes buffered ahead). Suspect renderer-side network "
+                        "or decode bottleneck.",
+                        track.track_id,
+                        write_stall,
+                        queue.qsize() * STREAM_CHUNK_SIZE,
+                    )
+                bytes_sent += len(msg)
+        except asyncio.CancelledError:
+            logger.debug(f"Stream cancelled for track {track.track_id}")
+            raise
+        except Exception as e:
+            logger.error(f"Proxy error for track {track.track_id}: {type(e).__name__}: {e}")
+            logger.debug(f"Full traceback: {traceback.format_exc()}")
+            self._report_delivery_failure(proxy_key, response is None)
+            if response is not None:
+                return response
+            return web.Response(status=502, text=f"Proxy error: {e}")
+        finally:
+            producer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await producer
+
+    async def _upstream_reader(
+        self,
+        track: RegisteredTrack,
+        proxy_key: str,
+        base_headers: Dict[str, str],
+        start_offset: int,
+        queue: "asyncio.Queue",
+    ) -> None:
+        """Read from the CDN into the read-ahead queue, self-healing on failure.
+
+        Runs as a background task next to the client-facing consumer loop in
+        ``_proxy_stream``. Reads as fast as the buffer allows and reconnects
+        with a Range resume from the last byte read, so brief CDN failures
+        never reach the client. Control messages (``_UpstreamHeaders``,
+        ``_UpstreamFatal``, ``_UpstreamDone``) and chunk bytes are enqueued in
+        order; this task never raises.
+        """
+        offset = start_offset  # absolute byte position of the next upstream byte
+        headers_enqueued = False
         retries = 0
         expired_url_retry_done = False
+        # No total timeout, but a per-read timeout so a stalled CDN connection
+        # fails fast instead of hanging forever.
+        timeout = ClientTimeout(total=None, connect=30, sock_read=READ_TIMEOUT_SECONDS)
 
         while True:
-            upstream_headers = dict(headers)
-            if bytes_sent:
-                upstream_headers["Range"] = f"bytes={request_start + bytes_sent}-"
+            upstream_headers = dict(base_headers)
+            if offset > start_offset:
+                upstream_headers["Range"] = f"bytes={offset}-"
 
             try:
                 logger.debug(
@@ -331,7 +545,7 @@ class AudioProxyServer:
                             # (401/403/410), not an exception — refresh and retry
                             # once before failing the renderer's request.
                             if (
-                                response is None
+                                not headers_enqueued
                                 and not expired_url_retry_done
                                 and upstream_response.status in (401, 403, 410)
                             ):
@@ -347,83 +561,60 @@ class AudioProxyServer:
                                 f"Upstream error for track {track.track_id}: "
                                 f"{upstream_response.status}"
                             )
-                            self._report_delivery_failure(proxy_key, response is None)
-                            if response is None:
-                                return web.Response(
-                                    status=502,
-                                    text=f"Upstream error: {upstream_response.status}",
+                            await queue.put(
+                                _UpstreamFatal(
+                                    reason=f"upstream status {upstream_response.status}",
+                                    status=upstream_response.status,
                                 )
-                            # Headers already sent — nothing more we can do
-                            return response
+                            )
+                            return
 
-                        if bytes_sent and upstream_response.status != 206:
+                        if offset > start_offset and upstream_response.status != 206:
                             # Upstream ignored our resume Range; restarting from
                             # byte 0 would corrupt the audio stream
                             logger.error(
                                 f"Upstream ignored resume Range for track {track.track_id}; "
                                 "aborting stream"
                             )
-                            self._report_delivery_failure(proxy_key, False)
-                            assert response is not None
-                            return response
-
-                        if response is None:
-                            # First successful connection: send headers to client
-                            status = 206 if upstream_response.status == 206 else 200
-                            response_headers: Dict[str, str] = {
-                                "Content-Type": track.content_type,
-                                "Accept-Ranges": "bytes",
-                            }
-                            if "Content-Length" in upstream_response.headers:
-                                cl = upstream_response.headers["Content-Length"]
-                                response_headers["Content-Length"] = cl
-                                expected_bytes = int(cl) if cl.isdigit() else None
-                            if "Content-Range" in upstream_response.headers:
-                                response_headers["Content-Range"] = upstream_response.headers[
-                                    "Content-Range"
-                                ]
-
-                            logger.debug(
-                                f"Streaming track {track.track_id}, headers: {response_headers}"
+                            await queue.put(
+                                _UpstreamFatal(reason="upstream ignored resume Range request")
                             )
-                            response = web.StreamResponse(
-                                status=status,
-                                headers=response_headers,
-                            )
-                            await response.prepare(request)
+                            return
 
-                        # Stream chunks to client
-                        async for chunk in upstream_response.content.iter_chunked(
-                            STREAM_CHUNK_SIZE
-                        ):
-                            try:
-                                await response.write(chunk)
-                                bytes_sent += len(chunk)
-                            except (ConnectionResetError, ConnectionError):
-                                self._log_stream_end(
-                                    track=track,
-                                    bytes_sent=bytes_sent,
-                                    expected_bytes=expected_bytes,
-                                    elapsed=time.monotonic() - stream_start,
-                                    is_range=is_range,
-                                    completed=False,
+                        if not headers_enqueued:
+                            headers_enqueued = True
+                            await queue.put(
+                                _UpstreamHeaders(
+                                    status=upstream_response.status,
+                                    content_length=upstream_response.headers.get("Content-Length"),
+                                    content_range=upstream_response.headers.get("Content-Range"),
                                 )
-                                return response
+                            )
 
-                await response.write_eof()
-                self._log_stream_end(
-                    track=track,
-                    bytes_sent=bytes_sent,
-                    expected_bytes=expected_bytes,
-                    elapsed=time.monotonic() - stream_start,
-                    is_range=is_range,
-                    completed=True,
-                )
-                return response
+                        chunks = upstream_response.content.iter_chunked(STREAM_CHUNK_SIZE)
+                        while True:
+                            read_start = time.monotonic()
+                            chunk = await chunks.__anext__()
+                            read_stall = time.monotonic() - read_start
+                            if read_stall >= SLOW_UPSTREAM_READ_SECONDS:
+                                logger.warning(
+                                    "Upstream stall for track %s: CDN sent no data for "
+                                    "%.1fs (offset %d, %d bytes buffered ahead). The "
+                                    "read-ahead buffer absorbs this; frequent stalls "
+                                    "point at the CDN leg.",
+                                    track.track_id,
+                                    read_stall,
+                                    offset,
+                                    queue.qsize() * STREAM_CHUNK_SIZE,
+                                )
+                            offset += len(chunk)
+                            await queue.put(chunk)
 
             except asyncio.CancelledError:
-                logger.debug(f"Stream cancelled for track {track.track_id}")
                 raise
+            except StopAsyncIteration:
+                await queue.put(_UpstreamDone())
+                return
             except (ClientError, asyncio.TimeoutError) as e:
                 # Upstream-side failure — retry with a Range resume
                 retries += 1
@@ -432,41 +623,22 @@ class AudioProxyServer:
                         f"Upstream failed for track {track.track_id} after "
                         f"{MAX_UPSTREAM_RETRIES} retries: {type(e).__name__}: {e}"
                     )
-                    self._report_delivery_failure(proxy_key, response is None)
-                    if response is None:
-                        return web.Response(status=502, text=f"Upstream error: {e}")
-                    self._log_stream_end(
-                        track=track,
-                        bytes_sent=bytes_sent,
-                        expected_bytes=expected_bytes,
-                        elapsed=time.monotonic() - stream_start,
-                        is_range=is_range,
-                        completed=False,
-                    )
-                    return response
+                    await queue.put(_UpstreamFatal(reason=f"{type(e).__name__}: {e}"))
+                    return
                 logger.warning(
-                    f"Upstream connection lost for track {track.track_id} after "
-                    f"{bytes_sent} bytes ({type(e).__name__}: {e}); "
+                    f"Upstream connection lost for track {track.track_id} at "
+                    f"offset {offset} ({type(e).__name__}: {e}); "
                     f"reconnecting ({retries}/{MAX_UPSTREAM_RETRIES})"
                 )
                 await asyncio.sleep(UPSTREAM_RETRY_DELAY_SECONDS * retries)
                 await self._refresh_track_url(track, force=True)
-            except (ConnectionResetError, ConnectionError) as e:
-                # Client disconnected - this is normal when Sonos probes or seeks
-                logger.debug(
-                    f"Client connection closed for track {track.track_id}: {type(e).__name__}"
-                )
-                if response is not None:
-                    return response
-                return web.Response(status=499, text="Client closed connection")
             except Exception as e:
-                logger.error(f"Proxy error for track {track.track_id}: {type(e).__name__}: {e}")
-                logger.error(f"URL was: {track.qobuz_url[:100]}...")
+                logger.error(
+                    f"Upstream reader error for track {track.track_id}: {type(e).__name__}: {e}"
+                )
                 logger.debug(f"Full traceback: {traceback.format_exc()}")
-                self._report_delivery_failure(proxy_key, response is None)
-                if response is not None:
-                    return response
-                return web.Response(status=502, text=f"Proxy error: {e}")
+                await queue.put(_UpstreamFatal(reason=f"{type(e).__name__}: {e}"))
+                return
 
     async def _refresh_track_url(self, track: RegisteredTrack, force: bool = False) -> bool:
         """Fetch a fresh streaming URL before retrying (signed URLs can go stale).
@@ -492,6 +664,7 @@ class AudioProxyServer:
     def _log_stream_end(
         self,
         track: RegisteredTrack,
+        proxy_key: str,
         bytes_sent: int,
         expected_bytes: Optional[int],
         elapsed: float,
@@ -506,6 +679,12 @@ class AudioProxyServer:
         Mbit/s well under the stream bitrate points at the proxy/network not
         keeping the device's buffer full; a high rate that simply stops points
         at the renderer being unable to sustain decode/output at this quality.
+
+        A short full-body GET could be either a genuine drop or a probe (Sonos
+        aborts its startup GET and re-opens immediately). The warning is held
+        back for ``PROBE_FOLLOWUP_WINDOW_SECONDS`` and downgraded to debug when
+        a follow-up request for the same track arrives — see
+        ``_note_followup_request``.
         """
         rate_mbps = (bytes_sent * 8 / elapsed / 1_000_000) if elapsed > 0 else 0.0
         pct = f"{bytes_sent / expected_bytes * 100:.1f}%" if expected_bytes else "?"
@@ -514,16 +693,15 @@ class AudioProxyServer:
         # well short of the advertised length. This is the stutter/stop symptom.
         short = expected_bytes is not None and bytes_sent < expected_bytes * 0.95
         if not completed and short and not is_range:
-            logger.warning(
-                "Renderer dropped track %s mid-stream: sent %d/%d bytes (%s) in "
-                "%.1fs (%.2f Mbit/s avg). Suspect buffer underrun or renderer "
-                "cannot sustain this quality.",
-                track.track_id,
-                bytes_sent,
-                expected_bytes,
-                pct,
-                elapsed,
-                rate_mbps,
+            self._defer_drop_warning(
+                proxy_key,
+                _PendingDrop(
+                    track_id=track.track_id,
+                    bytes_sent=bytes_sent,
+                    expected_bytes=expected_bytes,
+                    elapsed=elapsed,
+                    rate_mbps=rate_mbps,
+                ),
             )
         elif completed:
             logger.debug(
@@ -543,6 +721,75 @@ class AudioProxyServer:
                 is_range,
                 elapsed,
                 rate_mbps,
+            )
+
+    def _defer_drop_warning(self, proxy_key: str, record: _PendingDrop) -> None:
+        """Hold back a "dropped mid-stream" warning for the probe window.
+
+        If the renderer re-requests the same track within the window (the Sonos
+        startup pattern: open, sniff, abort, re-open), the pending records are
+        downgraded to debug instead of logged as warnings.
+        """
+        self._pending_drop_logs.setdefault(proxy_key, []).append(record)
+        if proxy_key not in self._pending_drop_flushers:
+            self._pending_drop_flushers[proxy_key] = asyncio.ensure_future(
+                self._flush_pending_drops_later(proxy_key)
+            )
+
+    def _note_followup_request(self, proxy_key: str) -> None:
+        """A new request for this track arrived: resolve pending drop warnings.
+
+        Called synchronously at the start of ``_proxy_stream``, before any
+        await, so it cannot race the flusher waking up.
+        """
+        records = self._pending_drop_logs.pop(proxy_key, None)
+        if not records:
+            return
+        flusher = self._pending_drop_flushers.pop(proxy_key, None)
+        if flusher is not None:
+            flusher.cancel()
+        for record in records:
+            pct = (
+                f"{record.bytes_sent / record.expected_bytes * 100:.1f}%"
+                if record.expected_bytes
+                else "?"
+            )
+            logger.debug(
+                "Client dropped track %s after %d/%d bytes (%s) in %.1fs "
+                "(%.2f Mbit/s avg) but re-requested it within %.1fs — probe "
+                "pattern, not a mid-stream drop",
+                record.track_id,
+                record.bytes_sent,
+                record.expected_bytes,
+                pct,
+                record.elapsed,
+                record.rate_mbps,
+                PROBE_FOLLOWUP_WINDOW_SECONDS,
+            )
+
+    async def _flush_pending_drops_later(self, proxy_key: str) -> None:
+        """Log held-back drop warnings once the probe window has passed."""
+        try:
+            await asyncio.sleep(PROBE_FOLLOWUP_WINDOW_SECONDS)
+        finally:
+            self._pending_drop_flushers.pop(proxy_key, None)
+        records = self._pending_drop_logs.pop(proxy_key, [])
+        for record in records:
+            pct = (
+                f"{record.bytes_sent / record.expected_bytes * 100:.1f}%"
+                if record.expected_bytes
+                else "?"
+            )
+            logger.warning(
+                "Renderer dropped track %s mid-stream: sent %d/%d bytes (%s) in "
+                "%.1fs (%.2f Mbit/s avg). Suspect buffer underrun or renderer "
+                "cannot sustain this quality.",
+                record.track_id,
+                record.bytes_sent,
+                record.expected_bytes,
+                pct,
+                record.elapsed,
+                record.rate_mbps,
             )
 
     def _get_local_ip(self) -> str:
